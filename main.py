@@ -1,184 +1,149 @@
-"""Запуск игры: python main.py"""
-
-import os
+import random
 import sqlite3
 from pathlib import Path
 
-os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
-import pygame as pg
-
-from level import Level, WIDTH, HEIGHT
-from scores import ScoreBoard
-from view import View, SIZE, ASSETS
-
-STEP = 1 / 60
-SOUNDS = ("start", "jump", "pickup", "hit", "win", "lose")
+import pygame
 
 
-class Game:
-    def __init__(self, database):
-        pg.init()
-        pg.display.set_caption("Искра")
-        pg.display.set_icon(pg.image.load(ASSETS / "bot0.png"))
-        desktop_w, desktop_h = pg.display.get_desktop_sizes()[0]
-        scale = min(3, (desktop_w - 32) / WIDTH, (desktop_h - 90) / HEIGHT)
-        self.window = pg.display.set_mode((int(WIDTH * scale), int(HEIGHT * scale)), pg.RESIZABLE)
-        self.view = View()
-        self.sounds = {}
-        if pg.mixer.get_init():
-            self.sounds = {key: pg.mixer.Sound(ASSETS / f"{key}.wav") for key in SOUNDS}
-        self.muted = not self.sounds
-        self.board = ScoreBoard(database)
-        self.ranking = self.board.top()
-        self.level = None
-        self.name = ""
-        self.error = ""
-        self.running = True
-        self.clock = pg.time.Clock()
-        self.time = 0.0
-        self.change_screen("menu")
+FIELD = pygame.Rect(10, 55, 620, 415)
+TIME_LIMIT = 20
+COIN_COUNT = 10
 
-    def change_screen(self, screen):
-        self.screen = screen
-        self.held = set()
-        self.jump = self.drop = False
-        self.remainder = 0.0
-        self.error = ""
-        if screen == "menu":
-            pg.key.start_text_input()
-        else:
-            pg.key.stop_text_input()
 
-    def sound(self, key):
-        if not self.muted:
-            self.sounds[key].play()
+class Player:
+    def __init__(self):
+        self.rect = pygame.Rect(0, 0, 30, 30)
+        self.rect.center = FIELD.center
 
-    def start(self):
-        self.name = self.name.strip()
-        if not self.name:
-            self.error = "Сначала введи ник"
-            return
-        self.level = Level()
-        self.view.effects.clear()
-        self.change_screen("play")
-        self.sound("start")
+    def move(self, keys):
+        if keys[pygame.K_LEFT]:
+            self.rect.x -= 4
+        if keys[pygame.K_RIGHT]:
+            self.rect.x += 4
+        if keys[pygame.K_UP]:
+            self.rect.y -= 4
+        if keys[pygame.K_DOWN]:
+            self.rect.y += 4
+        self.rect.clamp_ip(FIELD)
 
-    def finish(self):
-        self.change_screen("result")
-        self.sound("win" if self.level.result == "win" else "lose")
-        try:
-            self.board.save(self.name, self.level.score)
-            self.ranking = self.board.top()
-        except sqlite3.Error:
-            self.error = "Не удалось записать результат в базу"
 
-    def action(self, key):
-        if key == pg.K_F2:
-            if self.sounds:
-                self.muted = not self.muted
-                pg.mixer.stop()
-            return
-        enter = key in (pg.K_RETURN, pg.K_KP_ENTER)
-        if self.screen == "menu":
-            if enter:
-                self.start()
-            elif key == pg.K_BACKSPACE:
-                self.name = self.name[:-1]
-                self.error = ""
-            elif key == pg.K_TAB:
-                self.ranking = self.board.top()
-                self.change_screen("records")
-            elif key == pg.K_ESCAPE:
-                self.running = False
-        elif self.screen == "play":
-            if key == pg.K_ESCAPE:
-                self.change_screen("pause")
-            elif key == pg.K_UP:
-                self.jump = True
-            elif key == pg.K_DOWN:
-                self.drop = True
-            elif key in (pg.K_LEFT, pg.K_RIGHT):
-                self.held.add(key)
-        elif self.screen == "pause":
-            if enter or key == pg.K_ESCAPE:
-                self.change_screen("play")
-            elif key == pg.K_TAB:
-                self.change_screen("menu")
-        elif self.screen == "result":
-            if enter:
-                self.start()
-            elif key == pg.K_ESCAPE:
-                self.name = ""
-                self.change_screen("menu")
-        elif self.screen == "records" and (enter or key in (pg.K_ESCAPE, pg.K_TAB)):
-            self.change_screen("menu")
+class Database:
+    def __init__(self, path):
+        self.conn = sqlite3.connect(path)
+        self.conn.execute("CREATE TABLE IF NOT EXISTS scores (name TEXT, score INTEGER)")
 
-    def viewport(self):
-        return pg.Rect((0, 0), SIZE).fit(self.window.get_rect())
+    def save(self, name, score):
+        self.conn.execute("INSERT INTO scores VALUES (?, ?)", (name, score))
+        self.conn.commit()
 
-    def mouse(self, pos):
-        frame = self.viewport()
-        return ((pos[0] - frame.x) * SIZE[0] // max(1, frame.width),
-                (pos[1] - frame.y) * SIZE[1] // max(1, frame.height))
+    def top(self):
+        # Для каждого игрока берём только его лучший результат.
+        return self.conn.execute("""
+            SELECT name, MAX(score) AS best FROM scores
+            GROUP BY name ORDER BY best DESC, name LIMIT 5
+        """).fetchall()
 
-    def event(self, event):
-        if event.type == pg.QUIT:
-            self.running = False
-        elif event.type == pg.WINDOWFOCUSLOST and self.screen == "play":
-            self.change_screen("pause")
-        elif event.type == pg.KEYUP:
-            self.held.discard(event.key)
-        elif event.type == pg.KEYDOWN:
-            self.action(event.key)
-        elif event.type == pg.TEXTINPUT and self.screen == "menu":
-            for ch in event.text:
-                if len(self.name) < 14 and (ch.isalnum() or ch in " ._-"):
-                    self.name += ch
-                    self.error = ""
-        elif event.type == pg.MOUSEBUTTONDOWN and event.button == 1:
-            for rect, key in self.view.buttons:
-                if rect.collidepoint(self.mouse(event.pos)):
-                    self.action(key)
-                    break
+    def close(self):
+        self.conn.close()
 
-    def update(self, seconds):
-        self.time += seconds
-        if self.screen != "play":
-            return
-        # Фиксированный шаг сохраняет высоту прыжка при разной частоте кадров.
-        self.remainder += seconds
-        direction = int(pg.K_RIGHT in self.held) - int(pg.K_LEFT in self.held)
-        while self.remainder >= STEP:
-            self.remainder -= STEP
-            for effect in self.level.step(STEP, direction, self.jump, self.drop):
-                self.view.flash(self.level, effect)
-                self.sound(effect)
-            self.jump = self.drop = False
-            if self.level.result:
-                self.finish()
-                break
 
-    def render(self):
-        frame = self.viewport()
-        self.view.draw(self, self.mouse(pg.mouse.get_pos()))
-        image = self.view.canvas
-        if frame.size != SIZE:
-            image = pg.transform.scale(image, frame.size)
-        self.window.fill("#100e29")
-        self.window.blit(image, frame)
-        pg.display.flip()
+def create_coins():
+    # Выбираем разные клетки, чтобы монеты не накладывались друг на друга.
+    cells = [(x, y) for x in range(58, 600, 100) for y in range(100, 410, 100)]
+    return [pygame.Rect(x, y, 24, 24) for x, y in random.sample(cells, COIN_COUNT)]
 
-    def run(self):
-        while self.running:
-            seconds = min(self.clock.tick(60) / 1000, 0.25)
-            for event in pg.event.get():
-                self.event(event)
-            self.update(seconds)
-            self.render()
+
+def main():
+    pygame.init()
+    screen = pygame.display.set_mode((640, 480))
+    pygame.display.set_caption("Собери монеты")
+    pygame.key.start_text_input()
+    clock = pygame.time.Clock()
+    font = pygame.font.SysFont("arial,dejavusans,liberationsans", 23)
+    title = pygame.font.SysFont("arial,dejavusans,liberationsans", 34, bold=True)
+    db = Database(Path.home() / "spark_run_coins.db")
+
+    def text(message, x, y, style=font):
+        image = style.render(message, True, (30, 35, 45))
+        screen.blit(image, image.get_rect(center=(x, y)))
+
+    name = ""
+    state = "start"
+    running = True
+    while running:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+            elif event.type == pygame.TEXTINPUT and state == "start":
+                name = (name + event.text).lstrip()[:12]
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    running = False
+                elif state == "start" and event.key == pygame.K_BACKSPACE:
+                    name = name[:-1]
+                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    if state == "start" and name.strip():
+                        name = name.strip()
+                        player = Player()
+                        coins = create_coins()
+                        score = 0
+                        start = pygame.time.get_ticks()
+                        state = "play"
+                    elif state == "end":
+                        state = "start"
+
+        screen.fill((239, 242, 247))
+        if state == "start":
+            text("Собери монеты", 320, 80, title)
+            text(f"Собери все {COIN_COUNT} монет за {TIME_LIMIT} секунд.", 320, 150)
+            text("Управляй синим квадратом с помощью стрелок.", 320, 185)
+            text("Введи ник", 320, 250)
+            pygame.draw.rect(screen, "white", (145, 275, 350, 45))
+            text(name + "_", 320, 297)
+            text("Enter — начать игру", 320, 375)
+            text("Esc — выход", 320, 415)
+
+        elif state == "play":
+            elapsed = (pygame.time.get_ticks() - start) // 1000
+            seconds = max(0, TIME_LIMIT - elapsed)
+            player.move(pygame.key.get_pressed())
+            if seconds > 0:
+                for coin in coins[:]:
+                    if player.rect.colliderect(coin):
+                        coins.remove(coin)
+                        score += 1
+
+            text(f"Очки: {score} / {COIN_COUNT}", 105, 28)
+            text(f"Время: {seconds} с", 540, 28)
+            pygame.draw.rect(screen, "white", FIELD)
+            for coin in coins:
+                pygame.draw.circle(screen, (205, 137, 12), coin.center, 12)
+                pygame.draw.circle(screen, (255, 207, 48), coin.center, 10)
+            pygame.draw.rect(screen, (42, 105, 220), player.rect)
+
+            if not coins or seconds <= 0:
+                if not coins:
+                    score += seconds
+                db.save(name, score)
+                leaders = db.top()
+                state = "end"
+
+        elif state == "end":
+            text("Победа!" if not coins else "Время вышло!", 320, 48, title)
+            text(f"{name}, твои очки: {score}", 320, 98)
+            if not coins:
+                text(f"Бонус за скорость: +{seconds}", 320, 132)
+            text("Топ-5 игроков", 320, 190, title)
+            for i, (nick, points) in enumerate(leaders, 1):
+                text(f"{i}. {nick} — {points}", 320, 200 + i * 32)
+            text("Enter — в меню       Esc — выход", 320, 425)
+
+        pygame.display.flip()
+        clock.tick(60)
+
+    db.close()
+    pygame.quit()
 
 
 if __name__ == "__main__":
-    try:
-        Game(Path.home() / ".spark-run" / "scores.db").run()
-    finally:
-        pg.quit()
+    main()
